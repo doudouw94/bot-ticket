@@ -90,7 +90,7 @@ def load_config():
     cfg = dict(DEFAULT_CONFIG)
     try:
         if USE_DB:
-            with closing(psycopg2.connect(DATABASE_URL)) as conn, conn.cursor() as c:
+            with closing(psycopg2.connect(DATABASE_URL, connect_timeout=5)) as conn, conn.cursor() as c:
                 c.execute("CREATE TABLE IF NOT EXISTS ticket_config (key TEXT PRIMARY KEY, value TEXT)")
                 conn.commit()
                 c.execute("SELECT key, value FROM ticket_config")
@@ -105,7 +105,7 @@ def load_config():
 def save_config():
     try:
         if USE_DB:
-            with closing(psycopg2.connect(DATABASE_URL)) as conn, conn.cursor() as c:
+            with closing(psycopg2.connect(DATABASE_URL, connect_timeout=5)) as conn, conn.cursor() as c:
                 for k, v in config.items():
                     c.execute("""INSERT INTO ticket_config (key, value) VALUES (%s, %s)
                                  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""", (k, json.dumps(v)))
