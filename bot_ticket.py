@@ -19,7 +19,7 @@ except ImportError:
 TZ = ZoneInfo("Europe/Paris")
 
 # ==================== CONFIG ====================
-STAFF_ROLE_NAME = "tickets"   # rôle qui voit et répond aux tickets
+STAFF_ROLE_NAME = "tickets"   # rôle qui voit les tickets des dossiers non réglés avec /ticketacces
 
 # Catégorie Discord où sont créés les tickets de chaque type
 CATEGORIES = {
@@ -159,6 +159,26 @@ def ticket_ouvert(guild, user_id):
     return next((ch for ch in guild.text_channels if ch.topic and m in ch.topic), None)
 
 
+ACCES_STAFF = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                          attach_files=True, embed_links=True)
+
+
+def roles_acces(guild, key):
+    """Rôles qui voient les tickets de ce type : ceux de /ticketacces, sinon le rôle STAFF_ROLE_NAME."""
+    ids = config.get(f"acces_{key}")
+    if ids is None:
+        role = discord.utils.get(guild.roles, name=STAFF_ROLE_NAME)
+        return [role] if role else []
+    return [r for r in (guild.get_role(i) for i in ids) if r]
+
+
+def tickets_du_dossier(guild, key):
+    """Tickets actuellement ouverts de ce type (les autres salons de la catégorie ne sont pas touchés)."""
+    debut = TYPES[key][2] + "-"
+    return [ch for ch in guild.text_channels
+            if ch.category_id == CATEGORIES.get(key) and (proprietaire(ch) or ch.name.startswith(debut))]
+
+
 def panel_embed():
     def etat(key):
         return "🟢 Ouvert" if config[key] else "🔴 Fermé"
@@ -281,17 +301,15 @@ class TicketSelect(discord.ui.Select):
             return await interaction.followup.send(f"❌ Tu as déjà un ticket ouvert : {existant.mention}",
                                                    ephemeral=True)
 
-        staff_role = discord.utils.get(guild.roles, name=STAFF_ROLE_NAME)
-        acces = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
-                                            attach_files=True, embed_links=True)
+        staff_roles = roles_acces(guild, key)
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            member: acces,
+            member: ACCES_STAFF,
             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
                                                   manage_channels=True, embed_links=True, attach_files=True),
         }
-        if staff_role:
-            overwrites[staff_role] = acces
+        for role in staff_roles:
+            overwrites[role] = ACCES_STAFF
 
         category = guild.get_channel(CATEGORIES.get(key, 0))
         try:
@@ -317,7 +335,7 @@ class TicketSelect(discord.ui.Select):
             color=color,
         )
         # Les mentions DANS un embed ne notifient personne : on les met dans le texte du message
-        ping = f"{member.mention} {staff_role.mention}" if staff_role else member.mention
+        ping = " ".join([member.mention] + [r.mention for r in staff_roles])
         await ticket.send(content=ping, embed=embed, view=CloseTicketView())
 
         if key in QUESTIONNAIRES:
@@ -377,6 +395,66 @@ async def setticketlog(interaction: discord.Interaction):
     save_config()
     await interaction.response.send_message(f"✅ Salon de logs défini sur {interaction.channel.mention}",
                                             ephemeral=True)
+
+
+class AccesSelect(discord.ui.RoleSelect):
+    """Choix des rôles qui voient les tickets d'un dossier."""
+
+    def __init__(self, guild, key):
+        self.key = key
+        super().__init__(placeholder="Choisis le ou les rôles...", min_values=0, max_values=15,
+                         default_values=roles_acces(guild, key)[:15])
+
+    async def callback(self, interaction: discord.Interaction):
+        if not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message("❌ Admin seulement.", ephemeral=True)
+        if any(r.is_default() for r in self.values):
+            return await interaction.response.send_message(
+                "❌ Pas @everyone : tout le serveur verrait les tickets. Rien n'a été changé.", ephemeral=True)
+        await interaction.response.edit_message(content="⏳ Mise à jour des accès...", view=None)
+
+        guild = interaction.guild
+        apres = list(self.values)
+        config[f"acces_{self.key}"] = [r.id for r in apres]
+        save_config()
+
+        # Applique aussi le changement aux tickets déjà ouverts
+        faits = rates = 0
+        for ch in tickets_du_dossier(guild, self.key):
+            try:
+                # Enlève tous les rôles qui ne sont plus choisis (sauf @everyone et les rôles de bots)
+                for cible in list(ch.overwrites):
+                    if (isinstance(cible, discord.Role) and cible not in apres
+                            and not cible.is_default() and not cible.managed):
+                        await ch.set_permissions(cible, overwrite=None)
+                for role in apres:
+                    await ch.set_permissions(role, overwrite=ACCES_STAFF)
+                faits += 1
+            except discord.HTTPException as e:
+                print(f"Erreur accès #{ch.name} : {e!r}")
+                rates += 1
+
+        label, emoji, *_ = TYPES[self.key]
+        noms = ", ".join(r.mention for r in apres) or "personne (seulement les admins et celui qui ouvre le ticket)"
+        texte = f"✅ Tickets {emoji} **{label}** visibles par : {noms}\n{faits} ticket(s) déjà ouvert(s) mis à jour."
+        if rates:
+            texte += (f"\n⚠️ {rates} ticket(s) pas modifié(s) : donne au bot la permission **Gérer les rôles**, "
+                      "puis refais la commande.")
+        await interaction.edit_original_response(content=texte)
+
+
+@bot.tree.command(name="ticketacces", description="Choisir quels rôles voient les tickets d'un dossier")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+@app_commands.describe(dossier="Le type de ticket à régler")
+@app_commands.choices(dossier=[app_commands.Choice(name=v[0], value=k) for k, v in TYPES.items()])
+async def ticketacces(interaction: discord.Interaction, dossier: app_commands.Choice[str]):
+    view = discord.ui.View(timeout=180)
+    view.add_item(AccesSelect(interaction.guild, dossier.value))
+    await interaction.response.send_message(
+        f"Quels rôles peuvent voir les tickets **{dossier.name}** ?\n"
+        "Les rôles cochés remplacent les anciens. Les admins voient toujours tout.", view=view, ephemeral=True)
 
 
 @bot.tree.error
