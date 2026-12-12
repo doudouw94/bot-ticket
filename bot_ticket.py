@@ -124,6 +124,7 @@ class TicketBot(commands.Bot):
     async def setup_hook(self):
         # Boutons permanents (marchent après un redémarrage) + envoi des commandes / à Discord
         self.add_view(TicketPanelView())
+        self.add_view(TicketStaffView())
         self.add_view(CloseTicketView())
         try:
             await self.tree.sync()
@@ -283,6 +284,7 @@ class TicketSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
+        retenir_panneau(interaction.message)
         # Remet la liste à zéro, sinon on ne peut pas re-choisir la même catégorie ensuite
         try:
             await interaction.message.edit(embed=panel_embed(), view=TicketPanelView())
@@ -343,34 +345,77 @@ class TicketSelect(discord.ui.Select):
             await ticket.send(embed=discord.Embed(title=titre, description=texte, color=color))
 
 
-# ==================== PANNEAU PRINCIPAL ====================
+# ==================== PANNEAU PUBLIC ====================
 class TicketPanelView(discord.ui.View):
+    """Panneau public : seulement la liste pour ouvrir un ticket."""
+
     def __init__(self):
         super().__init__(timeout=None)
         self.add_item(TicketSelect())
-        self.maj_styles()
 
-    def maj_styles(self):
-        """Vert = ouvert, rouge = fermé (toujours d'après la config, pas d'après l'ancien message)."""
-        self.toggle_recrutement.style = (discord.ButtonStyle.green if config["recrutement"]
-                                         else discord.ButtonStyle.red)
-        self.toggle_affilie.style = discord.ButtonStyle.green if config["affilie"] else discord.ButtonStyle.red
+
+def retenir_panneau(message):
+    """Retient où est le panneau public, pour le mettre à jour depuis le panneau staff."""
+    if config.get("panel_msg") != message.id:
+        config["panel_channel"], config["panel_msg"] = message.channel.id, message.id
+        save_config()
+
+
+async def refresh_panneau():
+    channel = bot.get_channel(config.get("panel_channel") or 0)
+    if not channel:
+        return False
+    try:
+        await channel.get_partial_message(config["panel_msg"]).edit(embed=panel_embed(), view=TicketPanelView())
+        return True
+    except discord.HTTPException as e:
+        print(f"Erreur mise à jour du panneau : {e!r}")
+        return False
+
+
+# ==================== PANNEAU STAFF ====================
+def staff_embed():
+    def etat(key):
+        return "🟢 Ouvert" if config[key] else "🔴 Fermé"
+    return discord.Embed(
+        title="🛠️ Tickets - Panneau staff",
+        description=("Clique pour ouvrir ou fermer une catégorie (admins seulement).\n\n"
+                     f"**👤 Recrutement : {etat('recrutement')}**\n"
+                     f"**🤝 Affilié : {etat('affilie')}**"),
+        color=discord.Color.dark_gold(),
+    )
+
+
+class TicketStaffView(discord.ui.View):
+    """Boutons ouvrir / fermer, à poster dans un salon privé avec /ticketpanneau."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+        # Vert = ouvert, rouge = fermé
+        for btn, key in ((self.toggle_recrutement, "recrutement"), (self.toggle_affilie, "affilie")):
+            btn.style = discord.ButtonStyle.green if config[key] else discord.ButtonStyle.red
 
     async def basculer(self, interaction: discord.Interaction, key):
         if not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message("❌ Seul un admin peut faire ça.", ephemeral=True)
         config[key] = not config[key]
         save_config()
-        self.maj_styles()
-        await interaction.response.edit_message(embed=panel_embed(), view=self)
+        # Ancien panneau public qui a encore ces boutons : il redevient un panneau sans boutons staff
+        if any(getattr(c, "custom_id", None) == "ticket_select"
+               for ligne in interaction.message.components for c in getattr(ligne, "children", [])):
+            retenir_panneau(interaction.message)
+            return await interaction.response.edit_message(embed=panel_embed(), view=TicketPanelView())
+        await interaction.response.edit_message(embed=staff_embed(), view=TicketStaffView())
+        if not await refresh_panneau():
+            await interaction.followup.send(
+                "⚠️ C'est changé, mais je ne trouve pas le panneau public : refais `/ticket` dans son salon.",
+                ephemeral=True)
 
-    @discord.ui.button(label="Recrutement", emoji="👤", style=discord.ButtonStyle.green,
-                       custom_id="toggle_rec", row=1)
+    @discord.ui.button(label="Recrutement", emoji="👤", custom_id="toggle_rec")
     async def toggle_recrutement(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.basculer(interaction, "recrutement")
 
-    @discord.ui.button(label="Affilié", emoji="🤝", style=discord.ButtonStyle.green,
-                       custom_id="toggle_aff", row=1)
+    @discord.ui.button(label="Affilié", emoji="🤝", custom_id="toggle_aff")
     async def toggle_affilie(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self.basculer(interaction, "affilie")
 
@@ -384,6 +429,15 @@ class TicketPanelView(discord.ui.View):
 @app_commands.checks.has_permissions(administrator=True)
 async def ticket_cmd(interaction: discord.Interaction):
     await interaction.response.send_message(embed=panel_embed(), view=TicketPanelView())
+    retenir_panneau(await interaction.original_response())
+
+
+@bot.tree.command(name="ticketpanneau", description="Poste ici le panneau staff (à faire dans un salon privé)")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def ticketpanneau(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=staff_embed(), view=TicketStaffView())
 
 
 @bot.tree.command(name="setticketlog", description="Définit le salon actuel comme salon de logs des tickets")
